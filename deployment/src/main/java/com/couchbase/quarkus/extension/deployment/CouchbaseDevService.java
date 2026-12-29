@@ -28,90 +28,79 @@ import org.testcontainers.couchbase.CouchbaseService;
 
 import com.couchbase.quarkus.extension.runtime.CouchbaseBuildTimeConfig;
 
-import io.quarkus.deployment.IsNormal;
+import io.quarkus.deployment.IsDevServicesSupportedByLaunchMode;
 import io.quarkus.deployment.annotations.BuildStep;
 import io.quarkus.deployment.annotations.BuildSteps;
-import io.quarkus.deployment.builditem.CuratedApplicationShutdownBuildItem;
 import io.quarkus.deployment.builditem.DevServicesResultBuildItem;
-import io.quarkus.deployment.builditem.DevServicesResultBuildItem.RunningDevService;
+import io.quarkus.deployment.builditem.Startable;
 import io.quarkus.deployment.dev.devservices.DevServicesConfig;
 
 /**
  * This class provides a Quarkus DevService for Couchbase. The dev service provides all non enterprise features of Couchbase.
  */
-@BuildSteps(onlyIfNot = IsNormal.class, onlyIf = DevServicesConfig.Enabled.class)
+@BuildSteps(onlyIf = { IsDevServicesSupportedByLaunchMode.class, DevServicesConfig.Enabled.class })
 public class CouchbaseDevService {
 
     private static final Logger log = Logger.getLogger(CouchbaseDevService.class);
     private static final String DEFAULT_USERNAME = "Administrator";
     private static final String DEFAULT_PASSWORD = "password";
 
-    static volatile RunningDevService devService;
-
     @Inject
     CouchbaseBuildTimeConfig buildTimeConfig;
 
     @BuildStep
-    DevServicesResultBuildItem startCouchBase(
-            CuratedApplicationShutdownBuildItem closeBuildItem) {
+    DevServicesResultBuildItem startCouchBase() {
+        var config = ConfigProvider.getConfig();
 
-        if (ConfigProvider.getConfig()
-                .getOptionalValue("quarkus.couchbase.connection-string", String.class)
+        if (config.getOptionalValue("quarkus.couchbase.connection-string", String.class)
                 .filter(connectionString -> !connectionString.isBlank())
                 .isPresent()) {
             log.info("quarkus.couchbase.connection-string is set, skipping TestContainer deployment.");
             return null;
         }
 
-        if (devService != null) {
-            return devService.toBuildItem();
-        }
-
         // Credentials are required runtime config, but when DevServices provisions a container we
         // supply them ourselves (defaulting if unset) and inject the same values at runtime so the
         // app needs no credential configuration to connect to the container.
-        var config = ConfigProvider.getConfig();
-        String username = config.getOptionalValue("quarkus.couchbase.username", String.class).orElse(DEFAULT_USERNAME);
-        String password = config.getOptionalValue("quarkus.couchbase.password", String.class).orElse(DEFAULT_PASSWORD);
-
-        QuarkusCouchbaseContainer couchbase = startContainer(username, password);
+        // bucket-name is runtime config but sourced from application.properties, so it's visible
+        // during the build phase. Provision that bucket so an injected Bucket bean is usable.
+        ContainerConfig containerConfig = new ContainerConfig(
+                buildTimeConfig.version(),
+                config.getOptionalValue("quarkus.couchbase.username", String.class).orElse(DEFAULT_USERNAME),
+                config.getOptionalValue("quarkus.couchbase.password", String.class).orElse(DEFAULT_PASSWORD),
+                buildTimeConfig.useDynamicPorts(),
+                config.getOptionalValue("quarkus.couchbase.bucket-name", String.class).filter(name -> !name.isBlank()));
 
         // The container always determines the connection string and UI port whether
         // dynamic or fixed, so we inject both at runtime. Since we only reach this point when no
         // connection string was set, we can safely set it.
-        Map<String, String> dynamicConfig = Map.of(
-                "quarkus.couchbase.connection-string", couchbase.getConnectionString(),
-                "quarkus.couchbase.username", username,
-                "quarkus.couchbase.password", password,
-                "quarkus.couchbase.devservices.ui-port", String.valueOf(couchbase.getMappedPort(8091)));
-
-        // Pass the dynamic values via config overrides so they're available at runtime
-        devService = new RunningDevService(CouchbaseQuarkusExtensionProcessor.FEATURE,
-                couchbase.getContainerId(), couchbase::close, dynamicConfig);
-        closeBuildItem.addCloseTask(couchbase::close, true);
-        return devService.toBuildItem();
-
+        return DevServicesResultBuildItem.<QuarkusCouchbaseContainer> owned()
+                .feature(CouchbaseQuarkusExtensionProcessor.FEATURE)
+                .serviceConfig(containerConfig)
+                .startable(() -> new QuarkusCouchbaseContainer(containerConfig))
+                .config(Map.of(
+                        "quarkus.couchbase.username", containerConfig.username(),
+                        "quarkus.couchbase.password", containerConfig.password()))
+                .configProvider(container -> Map.of(
+                        "quarkus.couchbase.connection-string", container.getConnectionString(),
+                        "quarkus.couchbase.devservices.ui-port",
+                        String.valueOf(container.getMappedPort(QuarkusCouchbaseContainer.MGMT_PORT))))
+                .build();
     }
 
-    private QuarkusCouchbaseContainer startContainer(String username, String password) {
-        // bucket-name is runtime config but sourced from application.properties, so it's visible
-        // during the build phase. Provision that bucket so an injected Bucket bean is usable.
-        Optional<String> bucketName = ConfigProvider.getConfig()
-                .getOptionalValue("quarkus.couchbase.bucket-name", String.class)
-                .filter(name -> !name.isBlank());
-        QuarkusCouchbaseContainer couchbase = new QuarkusCouchbaseContainer(buildTimeConfig.version(), username, password,
-                buildTimeConfig.useDynamicPorts(), bucketName);
-        // Index creation can fail while the new server is still rebalancing. A fresh container usually starts fine.
-        couchbase.withStartupAttempts(3);
-        couchbase.start();
-        return couchbase;
+    /**
+     * Everything that shapes the container. Quarkus compares it between restarts to decide whether the running container
+     * can be reused.
+     */
+    private record ContainerConfig(String version, String username, String password, boolean useDynamicPorts,
+            Optional<String> bucketName) {
     }
 
     /**
      * A {@link CouchbaseContainer} that exposes all ports to random or fixed values
      * depending on configuration
      */
-    private static class QuarkusCouchbaseContainer extends CouchbaseContainer {
+    private static class QuarkusCouchbaseContainer extends CouchbaseContainer implements Startable {
 
         // copied from org.testcontainers.couchbase.CouchbaseContainer
         private static final int MGMT_PORT = 8091;
@@ -131,16 +120,17 @@ public class CouchbaseDevService {
 
         private final boolean useDynamicPorts;
 
-        public QuarkusCouchbaseContainer(String version, String userName, String password, boolean useDynamicPorts,
-                Optional<String> bucketName) {
-            super("couchbase/server:" + version);
-            this.useDynamicPorts = useDynamicPorts;
-            withCredentials(userName, password);
+        QuarkusCouchbaseContainer(ContainerConfig config) {
+            super("couchbase/server:" + config.version());
+            this.useDynamicPorts = config.useDynamicPorts();
+            withCredentials(config.username(), config.password());
+            // Index creation can fail while the new server is still rebalancing. A fresh container usually starts fine.
+            withStartupAttempts(3);
             // we enable all non-enterprise services because we don't know which ones are needed
             withEnabledServices(CouchbaseService.EVENTING, CouchbaseService.INDEX, CouchbaseService.KV,
                     CouchbaseService.QUERY, CouchbaseService.SEARCH);
 
-            bucketName.ifPresent(name -> withBucket(new BucketDefinition(name)));
+            config.bucketName().ifPresent(name -> withBucket(new BucketDefinition(name)));
 
             if (!useDynamicPorts) {
                 // Fixed ports mode, map container ports to the same host ports.
@@ -168,6 +158,16 @@ public class CouchbaseDevService {
         @Override
         public Integer getMappedPort(int originalPort) {
             return useDynamicPorts ? super.getMappedPort(originalPort) : originalPort;
+        }
+
+        @Override
+        public String getConnectionInfo() {
+            return getConnectionString();
+        }
+
+        @Override
+        public void close() {
+            super.close();
         }
     }
 }
