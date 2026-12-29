@@ -34,7 +34,7 @@ import com.couchbase.client.java.Cluster;
 import com.couchbase.client.java.env.ClusterEnvironment;
 import com.couchbase.quarkus.extension.ClusterEnvironmentCustomizer;
 
-import io.quarkus.test.QuarkusUnitTest;
+import io.quarkus.test.QuarkusExtensionTest;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
@@ -46,7 +46,7 @@ public class ClusterEnvironmentCustomizerTest {
     static final Supplier<Scheduler> SCHEDULER = Schedulers::boundedElastic;
 
     @RegisterExtension
-    static final QuarkusUnitTest test = new QuarkusUnitTest()
+    static final QuarkusExtensionTest test = new QuarkusExtensionTest()
             .setArchiveProducer(() -> ShrinkWrap.create(JavaArchive.class)
                     .addClasses(PublishOnCustomizer.class, LowPriorityTimeoutCustomizer.class,
                             HighPriorityTimeoutCustomizer.class))
